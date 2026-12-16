@@ -29,6 +29,7 @@ document.querySelector('#app').innerHTML = `
     <nav class="toolbar">
       <button class="tool active" data-tool="select" title="Select"><i data-lucide="mouse-pointer-2"></i><span>Select</span></button>
       <button class="tool" data-tool="text" title="Add text"><i data-lucide="type"></i><span>Text</span></button>
+      <button class="tool" data-tool="replace" title="Replace existing text"><i data-lucide="replace"></i><span>Replace</span></button>
       <button class="tool" data-tool="highlight" title="Highlight"><i data-lucide="highlighter"></i><span>Highlight</span></button>
       <button class="tool" data-tool="draw" title="Draw"><i data-lucide="pen-line"></i><span>Draw</span></button>
       <button class="tool" data-tool="shape" title="Add shape"><i data-lucide="square"></i><span>Shape</span></button>
@@ -64,6 +65,7 @@ document.querySelector('#app').innerHTML = `
         <div class="document-stage" id="documentStage" hidden>
           <div class="page-wrap" id="pageWrap">
             <canvas id="pdfCanvas"></canvas>
+            <div id="textLayer"></div>
             <canvas id="drawCanvas"></canvas>
             <div id="annotationLayer"></div>
           </div>
@@ -96,6 +98,7 @@ const els = {
   pageWrap: document.querySelector('#pageWrap'),
   pdfCanvas: document.querySelector('#pdfCanvas'),
   drawCanvas: document.querySelector('#drawCanvas'),
+  textLayer: document.querySelector('#textLayer'),
   annotationLayer: document.querySelector('#annotationLayer'),
   pageList: document.querySelector('#pageList'),
   fileName: document.querySelector('#fileName'),
@@ -140,10 +143,113 @@ async function renderPage(pageNumber) {
   els.zoomLabel.textContent = `${Math.round(state.scale * 100)}%`;
 
   await page.render({ canvasContext: els.pdfCanvas.getContext('2d'), viewport }).promise;
+  await renderTextLayer(page, viewport);
   els.annotationLayer.innerHTML = '';
   els.pageList.querySelectorAll('.page-thumbnail').forEach((item, index) => {
     item.classList.toggle('active', index + 1 === pageNumber);
   });
+  drawExistingAnnotations();
+}
+
+async function renderTextLayer(page, viewport) {
+  els.textLayer.innerHTML = '';
+  const { items, styles } = await page.getTextContent();
+  for (const item of items) {
+    if (!item.str?.trim() || !item.width) continue;
+    const transform = pdfjsLib.Util.transform(viewport.transform, item.transform);
+    const fontHeight = Math.hypot(transform[2], transform[3]);
+    const span = document.createElement('span');
+    span.className = 'pdf-text-item';
+    span.textContent = item.str;
+    span.style.left = `${transform[4]}px`;
+    span.style.top = `${transform[5] - fontHeight}px`;
+    span.style.width = `${item.width * viewport.scale}px`;
+    span.style.height = `${Math.max(fontHeight, item.height * viewport.scale)}px`;
+    span.onclick = (event) => {
+      if (state.tool !== 'replace') return;
+      event.stopPropagation();
+      replacePdfText(page, item, styles[item.fontName], transform, fontHeight, viewport);
+    };
+    els.textLayer.appendChild(span);
+  }
+}
+
+function sampleTextColor(x, y, width, height) {
+  const ctx = els.pdfCanvas.getContext('2d', { willReadFrequently: true });
+  const left = Math.max(0, Math.floor(x));
+  const top = Math.max(0, Math.floor(y));
+  const right = Math.min(els.pdfCanvas.width, Math.ceil(x + width));
+  const bottom = Math.min(els.pdfCanvas.height, Math.ceil(y + height));
+  if (right <= left || bottom <= top) {
+    return { color: [31, 41, 55], background: [255, 255, 255] };
+  }
+
+  const { data } = ctx.getImageData(left, top, right - left, bottom - top);
+  const colors = new Map();
+  for (let i = 0; i < data.length; i += 4) {
+    const key = [data[i], data[i + 1], data[i + 2]].map((channel) => Math.round(channel / 16)).join(',');
+    colors.set(key, (colors.get(key) || 0) + 1);
+  }
+  const background = [...colors.entries()]
+    .sort((a, b) => b[1] - a[1])[0]?.[0]
+    ?.split(',')
+    .map((channel) => Math.min(255, Number(channel) * 16)) || [240, 240, 240];
+  const foregrounds = [];
+  for (let i = 0; i < data.length; i += 4) {
+    const distance = Math.hypot(data[i] - background[0], data[i + 1] - background[1], data[i + 2] - background[2]);
+    if (distance >= 45) {
+      const key = [data[i], data[i + 1], data[i + 2]].map((channel) => Math.round(channel / 16)).join(',');
+      foregrounds.push(key);
+    }
+  }
+  const foregroundCounts = new Map();
+  foregrounds.forEach((key) => foregroundCounts.set(key, (foregroundCounts.get(key) || 0) + 1));
+  const foreground = [...foregroundCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]
+    ?.split(',')
+    .map((channel) => Math.min(255, Number(channel) * 16));
+  return {
+    color: foreground || [31, 41, 55],
+    background
+  };
+}
+
+function replacePdfText(page, item, style, transform, fontHeight, viewport) {
+  const replacement = window.prompt(`Replace "${item.str}" with:`, item.str);
+  if (replacement === null || replacement === item.str) return;
+
+  const x = transform[4];
+  const y = transform[5] - fontHeight;
+  const width = item.width * viewport.scale;
+  const height = Math.max(fontHeight, item.height * viewport.scale);
+  const pageWidth = viewport.width / viewport.scale;
+  const pdfFont = page.commonObjs.has(item.fontName) ? page.commonObjs.get(item.fontName) : null;
+  const fontInfo = pdfFont?.cssFontInfo;
+  const systemStyle = pdfFont?.systemFontInfo?.style;
+  const fontName = `${item.fontName} ${pdfFont?.loadedName || ''} ${pdfFont?.fallbackName || ''}`.toLowerCase();
+  const detectedFamily = fontInfo?.fontFamily || pdfFont?.loadedName || style?.fontFamily;
+  const family = detectedFamily && !/^(sans-serif|serif|monospace)$/i.test(detectedFamily)
+    ? detectedFamily
+    : getComputedStyle(document.body).fontFamily;
+  const italicAngle = Number(fontInfo?.italicAngle || 0);
+  const { color, background } = sampleTextColor(x, y, width, height);
+  const annotation = {
+    type: 'rewrite',
+    page: state.currentPage,
+    x: x / viewport.width,
+    y: y / viewport.height,
+    width: width / viewport.width,
+    height: height / viewport.height,
+    text: replacement,
+    fontSize: fontHeight / viewport.scale,
+    fontFamily: family,
+    bold: Number(fontInfo?.fontWeight) >= 600 || /bold|black|heavy|demi/i.test(`${fontName} ${systemStyle?.weight || ''}`),
+    italic: italicAngle !== 0 || /italic|oblique/i.test(`${fontName} ${systemStyle?.style || ''}`),
+    color,
+    background,
+    pageWidth
+  };
+  state.annotations.push(annotation);
+  els.annotationLayer.innerHTML = '';
   drawExistingAnnotations();
 }
 
@@ -170,6 +276,9 @@ document.querySelectorAll('.tool[data-tool]').forEach((button) => {
     button.classList.add('active');
     state.tool = button.dataset.tool;
     els.drawCanvas.style.pointerEvents = state.tool === 'draw' ? 'auto' : 'none';
+    els.textLayer.querySelectorAll('.pdf-text-item').forEach((item) => {
+      item.style.pointerEvents = state.tool === 'replace' ? 'auto' : 'none';
+    });
   };
 });
 
@@ -194,7 +303,15 @@ els.pageWrap.onpointerdown = (event) => {
 };
 
 function addTextAnnotation(x, y, savedText) {
-  const annotation = { type: 'text', page: state.currentPage, x, y, text: savedText || 'Type here' };
+  const annotation = {
+    type: 'text',
+    page: state.currentPage,
+    x,
+    y,
+    canvasWidth: els.pdfCanvas.width,
+    canvasHeight: els.pdfCanvas.height,
+    text: savedText || 'Type here'
+  };
   state.annotations.push(annotation);
   const element = renderTextAnnotation(annotation);
   element.focus();
@@ -246,7 +363,9 @@ function startRect(event) {
       x: finalRect.left - rect.left,
       y: finalRect.top - rect.top,
       width: finalRect.width,
-      height: finalRect.height
+      height: finalRect.height,
+      canvasWidth: els.pdfCanvas.width,
+      canvasHeight: els.pdfCanvas.height
     });
   };
   window.addEventListener('pointermove', move);
@@ -280,13 +399,20 @@ els.drawCanvas.onpointerup = () => {
   if (!drawing) return;
   drawing = false;
   if (currentPath?.length > 1) {
-    state.annotations.push({ type: 'draw', page: state.currentPage, points: currentPath });
+    state.annotations.push({
+      type: 'draw',
+      page: state.currentPage,
+      points: currentPath,
+      canvasWidth: els.drawCanvas.width,
+      canvasHeight: els.drawCanvas.height
+    });
   }
 };
 
 function drawExistingAnnotations() {
   state.annotations.filter((a) => a.page === state.currentPage).forEach((a) => {
     if (a.type === 'text') renderTextAnnotation(a);
+    if (a.type === 'rewrite') renderRewriteAnnotation(a);
     if (a.type === 'highlight') {
       const el = document.createElement('div');
       el.className = 'highlight-annotation';
@@ -301,6 +427,26 @@ function drawExistingAnnotations() {
     }
   });
   redrawPaths();
+}
+
+function renderRewriteAnnotation(annotation) {
+  const el = document.createElement('div');
+  el.className = 'replacement-annotation';
+  el.contentEditable = 'true';
+  el.spellcheck = false;
+  el.textContent = annotation.text;
+  el.style.left = `${annotation.x * els.pdfCanvas.width}px`;
+  el.style.top = `${annotation.y * els.pdfCanvas.height}px`;
+  el.style.minWidth = `${annotation.width * els.pdfCanvas.width}px`;
+  el.style.minHeight = `${annotation.height * els.pdfCanvas.height}px`;
+  el.style.fontSize = `${annotation.fontSize * (els.pdfCanvas.width / annotation.pageWidth)}px`;
+  el.style.fontFamily = annotation.fontFamily;
+  el.style.fontWeight = annotation.bold ? '700' : '400';
+  el.style.fontStyle = annotation.italic ? 'italic' : 'normal';
+  el.style.color = `rgb(${annotation.color.join(',')})`;
+  el.style.backgroundColor = `rgb(${annotation.background.join(',')})`;
+  el.oninput = () => { annotation.text = el.textContent; };
+  els.annotationLayer.appendChild(el);
 }
 
 function redrawPaths() {
@@ -335,20 +481,118 @@ document.querySelector('#deletePageBtn').onclick = async () => {
   await openPdf(state.bytes);
 };
 
+async function flattenRewrittenPage(pageIndex, annotations) {
+  const sourcePage = await state.pdf.getPage(pageIndex + 1);
+  const viewportAtUnitScale = sourcePage.getViewport({ scale: 1 });
+  const rasterScale = 2400 / Math.max(viewportAtUnitScale.width, viewportAtUnitScale.height);
+  const viewport = sourcePage.getViewport({ scale: rasterScale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(viewport.width);
+  canvas.height = Math.ceil(viewport.height);
+  const ctx = canvas.getContext('2d');
+  await sourcePage.render({ canvasContext: ctx, viewport }).promise;
+
+  const pageAnnotations = annotations.filter((annotation) => annotation.page === pageIndex + 1);
+  for (const annotation of pageAnnotations) {
+    if (annotation.type === 'rewrite') {
+      const x = annotation.x * canvas.width;
+      const y = annotation.y * canvas.height;
+      const width = annotation.width * canvas.width;
+      const height = annotation.height * canvas.height;
+      const padding = Math.max(1, rasterScale);
+      ctx.fillStyle = `rgb(${annotation.background.join(',')})`;
+      ctx.fillRect(x - padding, y - padding, width + padding * 2, height + padding * 2);
+
+      const fontSize = annotation.fontSize * rasterScale;
+      const fontStyle = annotation.italic ? 'italic' : 'normal';
+      const fontWeight = annotation.bold ? '700' : '400';
+      const fontFamily = annotation.fontFamily.includes(',')
+        ? annotation.fontFamily
+        : JSON.stringify(annotation.fontFamily);
+      ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${fontFamily}`;
+      await document.fonts.load(ctx.font);
+      ctx.fillStyle = `rgb(${annotation.color.join(',')})`;
+      ctx.textBaseline = 'top';
+      ctx.fillText(annotation.text || '', x, y);
+      continue;
+    }
+
+    const sourceWidth = annotation.canvasWidth || els.pdfCanvas.width;
+    const sourceHeight = annotation.canvasHeight || els.pdfCanvas.height;
+    const x = (value) => value / sourceWidth * canvas.width;
+    const y = (value) => value / sourceHeight * canvas.height;
+    if (annotation.type === 'text') {
+      ctx.font = `${14 * rasterScale}px Helvetica, Arial, sans-serif`;
+      ctx.fillStyle = '#1f2937';
+      ctx.textBaseline = 'top';
+      ctx.fillText(annotation.text || '', x(annotation.x), y(annotation.y));
+    } else if (annotation.type === 'highlight') {
+      ctx.fillStyle = 'rgba(255, 221, 51, 0.48)';
+      ctx.fillRect(x(annotation.x), y(annotation.y), x(annotation.width), y(annotation.height));
+    } else if (annotation.type === 'shape') {
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 2 * rasterScale;
+      ctx.strokeRect(x(annotation.x), y(annotation.y), x(annotation.width), y(annotation.height));
+    } else if (annotation.type === 'draw') {
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 2 * rasterScale;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      annotation.points.forEach((point, index) => {
+        if (index === 0) ctx.moveTo(x(point.x), y(point.y));
+        else ctx.lineTo(x(point.x), y(point.y));
+      });
+      ctx.stroke();
+    }
+  }
+
+  const png = await new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (!blob) reject(new Error('Could not rasterize the replaced PDF page.'));
+      else blob.arrayBuffer().then(resolve, reject);
+    }, 'image/png');
+  });
+  const flatDoc = await PDFDocument.create();
+  const flatPage = flatDoc.addPage([viewportAtUnitScale.width, viewportAtUnitScale.height]);
+  const image = await flatDoc.embedPng(new Uint8Array(png));
+  flatPage.drawImage(image, {
+    x: 0,
+    y: 0,
+    width: viewportAtUnitScale.width,
+    height: viewportAtUnitScale.height
+  });
+  return flatDoc;
+}
+
 document.querySelector('#downloadBtn').onclick = async () => {
   if (!state.pdf) {
     els.fileInput.click();
     return;
   }
-  const pdfDoc = await PDFDocument.load(state.bytes);
+  const sourceDoc = await PDFDocument.load(state.bytes);
+  const pdfDoc = await PDFDocument.create();
+  const rewrittenPages = new Set(
+    state.annotations.filter((annotation) => annotation.type === 'rewrite').map((annotation) => annotation.page)
+  );
+  for (let pageIndex = 0; pageIndex < sourceDoc.getPageCount(); pageIndex++) {
+    if (rewrittenPages.has(pageIndex + 1)) {
+      const flatDoc = await flattenRewrittenPage(pageIndex, state.annotations);
+      const [page] = await pdfDoc.copyPages(flatDoc, [0]);
+      pdfDoc.addPage(page);
+    } else {
+      const [page] = await pdfDoc.copyPages(sourceDoc, [pageIndex]);
+      pdfDoc.addPage(page);
+    }
+  }
   const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
 
   for (const annotation of state.annotations) {
     if (annotation.page > pdfDoc.getPageCount()) continue;
+    if (rewrittenPages.has(annotation.page)) continue;
     const page = pdfDoc.getPage(annotation.page - 1);
     const { width, height } = page.getSize();
-    const canvasWidth = els.pdfCanvas.width;
-    const canvasHeight = els.pdfCanvas.height;
+    const canvasWidth = annotation.canvasWidth || els.pdfCanvas.width;
+    const canvasHeight = annotation.canvasHeight || els.pdfCanvas.height;
     const sx = width / canvasWidth;
     const sy = height / canvasHeight;
 

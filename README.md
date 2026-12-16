@@ -13,7 +13,7 @@ Open the URL Vite prints (usually `http://localhost:5173`).
 
 ## Use
 
-Choose a PDF, select an editing tool from the toolbar, and make changes on the page. Download exports the current document with its annotations.
+Choose a PDF, select an editing tool from the toolbar, and make changes on the page. Choose **Replace**, then click existing text and enter the replacement. Download exports the current document with its annotations. Pages with replaced text are flattened to remove the original text data, so text on those pages is no longer selectable or searchable in the exported PDF.
 
 ## Publish
 

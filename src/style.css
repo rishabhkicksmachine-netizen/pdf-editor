@@ -72,12 +72,16 @@ button { font: inherit; }
 .document-stage { min-width: max-content; min-height: max-content; display: flex; justify-content: center; }
 .page-wrap { position: relative; background: #fff; box-shadow: 0 4px 22px rgba(15, 23, 42, .18); flex: none; }
 #pdfCanvas, #drawCanvas, #annotationLayer { position: absolute; inset: 0; width: 100%; height: 100%; }
+#textLayer { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
 #pdfCanvas { z-index: 1; }
 #drawCanvas { z-index: 3; pointer-events: none; }
 #annotationLayer { z-index: 4; pointer-events: none; }
+.pdf-text-item { position: absolute; display: block; overflow: hidden; color: transparent; user-select: none; }
 .text-annotation { position: absolute; min-width: 80px; min-height: 22px; padding: 3px 5px; color: #1f2937; font-size: 14px; line-height: 18px; border: 1px solid transparent; outline: none; cursor: text; }
 .text-annotation { pointer-events: auto; }
 .text-annotation:focus { border: 1px dashed #2563eb; background: rgba(255,255,255,.75); }
+.replacement-annotation { position: absolute; overflow: visible; padding: 0 1px; border: 1px solid transparent; outline: none; background: #fff; line-height: 1; white-space: pre; cursor: text; pointer-events: auto; }
+.replacement-annotation:focus { border: 1px dashed #2563eb; }
 .highlight-annotation { position: absolute; background: rgba(255, 221, 51, .48); mix-blend-mode: multiply; }
 .shape-annotation { position: absolute; border: 2px solid #ef4444; background: rgba(239,68,68,.04); }
 
